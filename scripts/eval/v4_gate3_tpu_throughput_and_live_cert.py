@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 from pathlib import Path
 import sys
 import tarfile
@@ -128,10 +129,11 @@ for profile, run_id in (
 
 receipt["tpu_live_heartbeat_benchmarks"] = live_res
 
-# 2. V4-S3 Training Throughput Benchmark (discovery_45m, T=1024, B=16 -> 16,384 pos/step!)
+# 2. V4-S3 Training Throughput Benchmark (discovery_45m, T=1024, pos_per_opt_step=16,384 via micro-batch + jax.lax.scan fallback!)
 rng = np.random.default_rng(7)
 T_LEN = 1024
-B_SZ = 16
+TARGET_BATCH_SIZE = 16
+POS_PER_OPT_STEP = T_LEN * TARGET_BATCH_SIZE
 n_hb = 60
 st_ex = build_interleaved_heartbeat_stream(
     video_groups=rng.normal(0.0, 0.5, size=(n_hb, 15, 1024)).astype(np.float16),
@@ -150,24 +152,80 @@ aud_c[ai >= 0] = st_ex["audio_codes"][ai[ai >= 0]].astype(np.int32)
 act_f[mi >= 0] = st_ex["action_feat"][mi[mi >= 0]].astype(np.float32)
 prop_f[mi >= 0] = st_ex["proprio_feat"][mi[mi >= 0]].astype(np.float32)
 
-batch = {
-    "modality_id": jnp.broadcast_to(jnp.asarray(st_ex["modality_id"][:T_LEN], dtype=jnp.int32)[:, None], (T_LEN, B_SZ)),
-    "heartbeat_id": jnp.broadcast_to(jnp.asarray(st_ex["heartbeat_id"][:T_LEN], dtype=jnp.int32)[:, None], (T_LEN, B_SZ)),
-    "dt_s": jnp.broadcast_to(jnp.asarray(st_ex["dt_s"][:T_LEN], dtype=jnp.float32)[:, None], (T_LEN, B_SZ)),
-    "reset_mask": jnp.broadcast_to(jnp.asarray(st_ex["reset_mask"][:T_LEN], dtype=jnp.bool_)[:, None], (T_LEN, B_SZ)),
-    "valid_mask": jnp.ones((T_LEN, B_SZ), dtype=jnp.float32),
-    "target_valid_mask": jnp.ones((T_LEN, B_SZ), dtype=jnp.float32),
-    "reliability": jnp.ones((T_LEN, B_SZ), dtype=jnp.float32),
-    "spatial_pos": jnp.broadcast_to(jnp.asarray(st_ex["spatial_pos"][:T_LEN], dtype=jnp.int32)[:, None], (T_LEN, B_SZ)),
-    "text_byte": jnp.broadcast_to(jnp.asarray(st_ex["text_byte"][:T_LEN], dtype=jnp.int32)[:, None], (T_LEN, B_SZ)),
-    "video_feat": jnp.broadcast_to(jnp.asarray(vid_f)[:, None, :], (T_LEN, B_SZ, 1024)),
-    "audio_codes": jnp.broadcast_to(jnp.asarray(aud_c)[:, None, :], (T_LEN, B_SZ, 16)),
-    "action_feat": jnp.broadcast_to(jnp.asarray(act_f)[:, None, :], (T_LEN, B_SZ, UNIFIED_ACTION_DIM)),
-    "proprio_feat": jnp.broadcast_to(jnp.asarray(prop_f)[:, None, :], (T_LEN, B_SZ, UNIFIED_PROPRIO_DIM)),
-    "action_mask": jnp.ones((T_LEN, B_SZ, UNIFIED_ACTION_DIM), dtype=jnp.float32),
-    "proprio_mask": jnp.ones((T_LEN, B_SZ, UNIFIED_PROPRIO_DIM), dtype=jnp.float32),
-    "episode_success": jnp.ones((T_LEN, B_SZ), dtype=jnp.int32),
-}
+_base_mod = np.asarray(st_ex["modality_id"][:T_LEN], dtype=np.int32)
+_base_hb = np.asarray(st_ex["heartbeat_id"][:T_LEN], dtype=np.int32)
+_base_dt = np.asarray(st_ex["dt_s"][:T_LEN], dtype=np.float32)
+_base_rst = np.asarray(st_ex["reset_mask"][:T_LEN], dtype=np.bool_)
+_base_sp = np.asarray(st_ex["spatial_pos"][:T_LEN], dtype=np.int32)
+_base_tb = np.asarray(st_ex["text_byte"][:T_LEN], dtype=np.int32)
+
+def _make_micro_batches(micro_b: int, grad_accum: int, *, padded_tail: bool = False):
+    assert micro_b * grad_accum == TARGET_BATCH_SIZE
+    vm = jnp.ones((grad_accum, T_LEN, micro_b), dtype=jnp.float32)
+    tvm = jnp.ones((grad_accum, T_LEN, micro_b), dtype=jnp.float32)
+    if padded_tail:
+        vm = vm.at[0, -64:, 0].set(0.0)
+        tvm = tvm.at[0, -64:, 0].set(0.0)
+    return {
+        "modality_id": jnp.broadcast_to(jnp.asarray(_base_mod)[None, :, None], (grad_accum, T_LEN, micro_b)),
+        "heartbeat_id": jnp.broadcast_to(jnp.asarray(_base_hb)[None, :, None], (grad_accum, T_LEN, micro_b)),
+        "dt_s": jnp.broadcast_to(jnp.asarray(_base_dt)[None, :, None], (grad_accum, T_LEN, micro_b)),
+        "reset_mask": jnp.broadcast_to(jnp.asarray(_base_rst)[None, :, None], (grad_accum, T_LEN, micro_b)),
+        "valid_mask": vm,
+        "target_valid_mask": tvm,
+        "reliability": jnp.ones((grad_accum, T_LEN, micro_b), dtype=jnp.float32),
+        "spatial_pos": jnp.broadcast_to(jnp.asarray(_base_sp)[None, :, None], (grad_accum, T_LEN, micro_b)),
+        "text_byte": jnp.broadcast_to(jnp.asarray(_base_tb)[None, :, None], (grad_accum, T_LEN, micro_b)),
+        "video_feat": jnp.broadcast_to(jnp.asarray(vid_f)[None, :, None, :], (grad_accum, T_LEN, micro_b, 1024)),
+        "audio_codes": jnp.broadcast_to(jnp.asarray(aud_c)[None, :, None, :], (grad_accum, T_LEN, micro_b, 16)),
+        "action_feat": jnp.broadcast_to(jnp.asarray(act_f)[None, :, None, :], (grad_accum, T_LEN, micro_b, UNIFIED_ACTION_DIM)),
+        "proprio_feat": jnp.broadcast_to(jnp.asarray(prop_f)[None, :, None, :], (grad_accum, T_LEN, micro_b, UNIFIED_PROPRIO_DIM)),
+        "action_mask": jnp.ones((grad_accum, T_LEN, micro_b, UNIFIED_ACTION_DIM), dtype=jnp.float32),
+        "proprio_mask": jnp.ones((grad_accum, T_LEN, micro_b, UNIFIED_PROPRIO_DIM), dtype=jnp.float32),
+        "episode_success": jnp.ones((grad_accum, T_LEN, micro_b), dtype=jnp.int32),
+    }
+
+def _is_hbm_oom(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return isinstance(exc, MemoryError) or any(
+        tok in msg for tok in ("resource_exhausted", "compiletimehbmoom", "out of memory", "memory space hbm")
+    )
+
+def _build_train_step(sp, opt, grad_accum: int):
+    @jax.jit
+    def _step(p, ost, micro_batches, rng_k):
+        sub_keys = jax.random.split(rng_k, grad_accum)
+
+        def _micro_loss(pp, mb, k_i):
+            return compute_v4_training_loss(
+                pp, mb, sp, k_i, matmul_dtype=jnp.bfloat16, wy_chunk_size=64, gqa_chunk_size=64, use_remat=True, assume_all_valid=False
+            )
+
+        grad_fn = jax.value_and_grad(_micro_loss, has_aux=True)
+        if grad_accum == 1:
+            mb0 = {k: v[0] for k, v in micro_batches.items()}
+            (loss, metrics), grads = grad_fn(p, mb0, sub_keys[0])
+        else:
+            def _accum_body(carry, xs):
+                g_acc, l_acc, m_acc = carry
+                mb_i, k_i = xs
+                (l_i, m_i), g_i = grad_fn(p, mb_i, k_i)
+                g_acc = jax.tree_util.tree_map(lambda a, b: a + b, g_acc, g_i)
+                m_acc = jax.tree_util.tree_map(lambda a, b: a + b, m_acc, m_i)
+                return (g_acc, l_acc + l_i, m_acc), None
+
+            mb0 = {k: v[0] for k, v in micro_batches.items()}
+            (l0, m0), g0 = grad_fn(p, mb0, sub_keys[0])
+            rest_mb = {k: v[1:] for k, v in micro_batches.items()}
+            (g_sum, l_sum, m_sum), _ = jax.lax.scan(_accum_body, (g0, l0, m0), (rest_mb, sub_keys[1:]))
+            inv_n = 1.0 / float(grad_accum)
+            grads = jax.tree_util.tree_map(lambda x: x * inv_n, g_sum)
+            loss = l_sum * inv_n
+            metrics = jax.tree_util.tree_map(lambda x: x * inv_n, m_sum)
+
+        upd, nost = opt.update(grads, ost, p)
+        return optax.apply_updates(p, upd), nost, loss, metrics
+    return _step
 
 train_bench = {}
 for rid in (
@@ -179,64 +237,79 @@ for rid in (
     "H3_self_forcing",
 ):
     sp = make_slwm_v4_spec("discovery_45m", run_id=rid)
-    params = init_v4_model_params(jax.random.PRNGKey(10), sp)
-    opt = make_v4_mup_optimizer(params, sp, peak_lr=1e-3, total_steps=1000, warmup_steps=50)
-    opt_st = opt.init(params)
+    oom_fallback_events = []
+    bench_done = False
 
-    @jax.jit
-    def _step(p, ost, b_in, rng_k):
-        def _lfn(pp):
-            return compute_v4_training_loss(
-                pp, b_in, sp, rng_k, matmul_dtype=jnp.bfloat16, wy_chunk_size=64, gqa_chunk_size=64, use_remat=True, assume_all_valid=False
+    for micro_b, grad_accum in ((16, 1), (8, 2), (4, 4)):
+        params = init_v4_model_params(jax.random.PRNGKey(10), sp)
+        opt = make_v4_mup_optimizer(params, sp, peak_lr=1e-3, total_steps=1000, warmup_steps=50)
+        opt_st = opt.init(params)
+        _step = _build_train_step(sp, opt, grad_accum)
+        mb_dense = _make_micro_batches(micro_b, grad_accum, padded_tail=False)
+        mb_padded = _make_micro_batches(micro_b, grad_accum, padded_tail=True)
+
+        try:
+            for wi in range(3):
+                params, opt_st, lval, _ = _step(params, opt_st, mb_dense, jax.random.PRNGKey(wi))
+                jax.block_until_ready(lval)
+
+            step_ms_dense = []
+            for ri in range(10):
+                t0 = time.perf_counter()
+                params, opt_st, lval, _ = _step(params, opt_st, mb_dense, jax.random.PRNGKey(100 + ri))
+                jax.block_until_ready(lval)
+                step_ms_dense.append((time.perf_counter() - t0) * 1000.0)
+
+            step_ms_padded = []
+            for ri in range(3):
+                t0 = time.perf_counter()
+                params, opt_st, lval_p, _ = _step(params, opt_st, mb_padded, jax.random.PRNGKey(200 + ri))
+                jax.block_until_ready(lval_p)
+                step_ms_padded.append((time.perf_counter() - t0) * 1000.0)
+
+            med_ms = float(np.median(step_ms_dense))
+            med_ms_pad = float(np.median(step_ms_padded))
+            pos_per_s = POS_PER_OPT_STEP / (med_ms / 1000.0)
+            hrs_450m = 450_000_000.0 / pos_per_s / 3600.0
+            train_bench[rid] = {
+                "seq_len": T_LEN,
+                "micro_batch_size": micro_b,
+                "grad_accum": grad_accum,
+                "pos_per_step": POS_PER_OPT_STEP,
+                "oom_fallback_events": oom_fallback_events,
+                "step_median_ms_dense": round(med_ms, 2),
+                "step_median_ms_padded_tail": round(med_ms_pad, 2),
+                "pos_per_sec_dense": round(pos_per_s, 1),
+                "est_hours_for_450m_pos": round(hrs_450m, 3),
+                "loss_finite": bool(jnp.isfinite(lval) and jnp.isfinite(lval_p)),
+            }
+            print(
+                f"[TRAIN TPU 45M/{rid}] micro_b={micro_b} grad_accum={grad_accum} dense={med_ms:.2f}ms "
+                f"padded_tail={med_ms_pad:.2f}ms throughput={pos_per_s:,.0f} pos/s est_450M={hrs_450m:.2f}h "
+                f"oom_fallbacks={len(oom_fallback_events)} finite={bool(jnp.isfinite(lval) and jnp.isfinite(lval_p))}",
+                flush=True,
             )
-        (loss, metrics), grads = jax.value_and_grad(_lfn, has_aux=True)(p)
-        upd, nost = opt.update(grads, ost, p)
-        return optax.apply_updates(p, upd), nost, loss, metrics
+            bench_done = True
+            break
+        except Exception as exc:
+            if not _is_hbm_oom(exc):
+                raise
+            short_err = str(exc).splitlines()[0][:240]
+            oom_fallback_events.append(
+                {"micro_batch_size": micro_b, "grad_accum": grad_accum, "error": short_err}
+            )
+            print(
+                f"[TRAIN TPU 45M/{rid}] OOM fallback at micro_b={micro_b} grad_accum={grad_accum}: {short_err}",
+                flush=True,
+            )
+        finally:
+            del _step, params, opt_st, mb_dense, mb_padded
+            if hasattr(jax, "clear_caches"):
+                jax.clear_caches()
+            gc.collect()
 
-    # Benchmark exact `v4_train.py` path (`assume_all_valid=False`) on BOTH dense (all-valid) AND padded-tail batches!
-    batch_padded = dict(batch)
-    batch_padded["valid_mask"] = batch["valid_mask"].at[-64:, 0].set(0.0)
-    batch_padded["target_valid_mask"] = batch["target_valid_mask"].at[-64:, 0].set(0.0)
-
-    for wi in range(3):
-        params, opt_st, lval, _ = _step(params, opt_st, batch, jax.random.PRNGKey(wi))
-        jax.block_until_ready(lval)
-
-    step_ms_dense = []
-    for ri in range(10):
-        t0 = time.perf_counter()
-        params, opt_st, lval, _ = _step(params, opt_st, batch, jax.random.PRNGKey(100 + ri))
-        jax.block_until_ready(lval)
-        step_ms_dense.append((time.perf_counter() - t0) * 1000.0)
-
-    step_ms_padded = []
-    for ri in range(3):
-        t0 = time.perf_counter()
-        params, opt_st, lval_p, _ = _step(params, opt_st, batch_padded, jax.random.PRNGKey(200 + ri))
-        jax.block_until_ready(lval_p)
-        step_ms_padded.append((time.perf_counter() - t0) * 1000.0)
-
-    med_ms = float(np.median(step_ms_dense))
-    med_ms_pad = float(np.median(step_ms_padded))
-    pos_per_s = (T_LEN * B_SZ) / (med_ms / 1000.0)
-    hrs_450m = 450_000_000.0 / pos_per_s / 3600.0
-    train_bench[rid] = {
-        "seq_len": T_LEN,
-        "batch_size": B_SZ,
-        "pos_per_step": T_LEN * B_SZ,
-        "step_median_ms_dense": round(med_ms, 2),
-        "step_median_ms_padded_tail": round(med_ms_pad, 2),
-        "pos_per_sec_dense": round(pos_per_s, 1),
-        "est_hours_for_450m_pos": round(hrs_450m, 3),
-        "loss_finite": bool(jnp.isfinite(lval) and jnp.isfinite(lval_p)),
-    }
-    print(
-        f"[TRAIN TPU 45M/{rid}] dense={med_ms:.2f}ms padded_tail={med_ms_pad:.2f}ms throughput={pos_per_s:,.0f} pos/s "
-        f"est_450M={hrs_450m:.2f}h finite={bool(jnp.isfinite(lval) and jnp.isfinite(lval_p))}",
-        flush=True,
-    )
-    del params, opt_st
-    gc.collect()
+    if not bench_done:
+        raise RuntimeError(f"All micro-batch schedules failed with HBM OOM for {rid}: {oom_fallback_events}")
 
 receipt["v4_s3_tpu_training_throughput"] = train_bench
 Path("/content/out/gate3_tpu_throughput_and_live_receipt.json").write_text(json.dumps(receipt, indent=2))
@@ -282,6 +355,8 @@ def main() -> None:
     print(f"[G3_TPU] accel={args.accel} session={session_name} start_bal={bal_start:.2f} CU rate={rate_start:.2f}", flush=True)
     tar_bytes = _build_bundle(_REPO_ROOT)
     created = False
+    downloaded_ok = False
+    used_acc = args.accel
     t_alloc = time.monotonic()
 
     try:
@@ -349,10 +424,34 @@ def main() -> None:
         )
         if dl.returncode != 0:
             raise RuntimeError(f"Download failed: {dl.stderr or dl.stdout}")
+        downloaded_ok = True
         print(f"[G3_TPU] Saved verified receipt to {args.out}", flush=True)
     finally:
         if created:
             verified_stop_session(session_name, cfg_path)
+        wall_sec = round(max(0.0, time.monotonic() - t_alloc), 2)
+        bal_end = bal_start
+        try:
+            bal_end, _ = query_balance(cfg_path)
+        except Exception as exc:
+            print(f"[G3_TPU WARN] query_balance failed during cleanup: {exc!r}", flush=True)
+        cu_spent = round(max(0.0, bal_start - bal_end), 4)
+        measured_cu_per_hr = round(cu_spent / (wall_sec / 3600.0), 3) if wall_sec > 0.0 else 0.0
+        print(
+            f"[G3_TPU] CU summary: accel={used_acc} bal_start={bal_start:.2f} bal_end={bal_end:.2f} "
+            f"cu_spent={cu_spent:.4f} wall_sec={wall_sec:.2f}s measured_cu_per_hr={measured_cu_per_hr:.3f}",
+            flush=True,
+        )
+        if downloaded_ok and args.out.is_file():
+            receipt_data = json.loads(args.out.read_text(encoding="utf-8"))
+            receipt_data["accel_requested"] = args.accel
+            receipt_data["accel_allocated"] = used_acc
+            receipt_data["bal_start"] = round(bal_start, 4)
+            receipt_data["bal_end"] = round(bal_end, 4)
+            receipt_data["cu_spent"] = cu_spent
+            receipt_data["wall_sec"] = wall_sec
+            receipt_data["measured_cu_per_hr"] = measured_cu_per_hr
+            args.out.write_text(json.dumps(receipt_data, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
