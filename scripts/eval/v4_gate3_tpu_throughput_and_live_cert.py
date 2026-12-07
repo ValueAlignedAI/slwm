@@ -258,10 +258,10 @@ def _build_bundle(repo_root: Path) -> bytes:
     )
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for rel in files:
-            p = repo_root / rel
-            data = p.read_bytes() if p.is_file() else b""
+            data = b"" if rel in ("data/__init__.py", "models/__init__.py") else (repo_root / rel).read_bytes()
             ti = tarfile.TarInfo(name=rel)
             ti.size = len(data)
+            ti.mode = 0o644
             tf.addfile(ti, io.BytesIO(data))
     return buf.getvalue()
 
@@ -337,6 +337,7 @@ def main() -> None:
             t_alloc_start=t_alloc,
             poll_interval_s=20.0,
             max_wall_s=1500.0,
+            remote_cwd="/content/slwm_v4",
         )
         print(tail[-3500:], flush=True)
         if rc != 0 or tripped or "GATE3_TPU_CERT_DONE" not in tail:

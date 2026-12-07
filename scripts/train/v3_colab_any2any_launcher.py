@@ -80,6 +80,7 @@ def _run_detached_remote_script_with_polling(
     t_alloc_start: float,
     poll_interval_s: float = 45.0,
     max_wall_s: float = 72000.0,
+    remote_cwd: str = "/content/slwm_v3",
 ) -> tuple[int, str, bool]:
     """Run a long GPU script completely detached from the Colab WebSocket and poll via short 3s heartbeats!
 
@@ -164,7 +165,7 @@ def _run_detached_remote_script_with_polling(
             "env['JAX_COMPILATION_CACHE_DIR'] = '/content/xla'\n"
             "env['JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS'] = '1'\n"
             f"lf = open({rem_log!r}, 'wb')\n"
-            f"p = subprocess.Popen([sys.executable, {rem_script!r}], stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, env=env, cwd='/content/slwm_v3')\n"
+            f"p = subprocess.Popen([sys.executable, {rem_script!r}], stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, env=env, cwd={remote_cwd!r})\n"
             f"with open({rem_pid!r}, 'w') as pf: pf.write(str(p.pid))\n"
             "print('DETACHED_LAUNCH_OK', p.pid, flush=True)\n"
         )

@@ -254,8 +254,11 @@ from models.v4 import (
     summarize_v4_accounting,
 )
 
-jax_devs = [str(d) for d in jax.devices()]
+jax_raw_devs = jax.devices()
+jax_devs = [str(d) for d in jax_raw_devs]
 print(f"[PART 2] JAX version={jax.__version__} devices={jax_devs}", flush=True)
+if not any("CudaDevice" in type(d).__name__ or "CudaDevice" in repr(d) for d in jax_raw_devs):
+    raise RuntimeError(f"JAX fell back to non-GPU devices: expected CudaDevice, got {jax_devs!r}")
 receipt["jax_version"] = jax.__version__
 receipt["jax_devices"] = jax_devs
 
@@ -317,7 +320,7 @@ for profile, run_id in (
         z_c, st_c = z0, st0
         for wi in range(15):
             z_c, st_c, out_c = _hb_step(z_c, st_c, jax.random.PRNGKey(wi), jnp.asarray(wi == 0))
-            jax.block_until_ready(out_c["video_patches"])
+            jax.block_until_ready(out_c["policy_probs"])
 
         # 1. SLWM-v4 isolated heartbeat timing + full 750-heartbeat (120.0s) continuous rollout on confirmation_150m A0 nfe=6
         n_rep = 750 if (profile == "confirmation_150m" and run_id == "A0_3to1_single_bank" and nfe == 6) else 60
@@ -443,10 +446,10 @@ def _build_bundle(repo_root: Path) -> bytes:
     )
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for rel in files:
-            p = repo_root / rel
-            data = p.read_bytes() if p.is_file() else b""
+            data = b"" if rel in ("data/__init__.py", "models/__init__.py") else (repo_root / rel).read_bytes()
             ti = tarfile.TarInfo(name=rel)
             ti.size = len(data)
+            ti.mode = 0o644
             tf.addfile(ti, io.BytesIO(data))
     return buf.getvalue()
 
@@ -494,7 +497,10 @@ def main() -> None:
             "with tarfile.open('/content/v4_g3_bundle.tar.gz', 'r:gz') as tf: tf.extractall('/content/slwm_v4')\n"
             "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'diffusers', 'transformers', 'accelerate', 'optax'], check=True)\n"
             "import torch, jax\n"
-            "print('GPU_PREP_OK', torch.cuda.get_device_name(0), 'jax_devs=', jax.devices(), flush=True)\n"
+            "devs = jax.devices()\n"
+            "if not any('CudaDevice' in type(d).__name__ or 'CudaDevice' in repr(d) for d in devs):\n"
+            "    raise RuntimeError(f'JAX GPU initialization failed: expected CudaDevice, got {devs!r}')\n"
+            "print('GPU_PREP_OK', torch.cuda.get_device_name(0), 'jax_devs=', [repr(d) for d in devs], flush=True)\n"
         )
         rc, out, err, tripped = _run_remote_kernel_python_with_watchdog(
             session_name,
@@ -510,8 +516,8 @@ def main() -> None:
             exec_timeout_s=420,
         )
         print(out, flush=True)
-        if rc != 0 or tripped or "GPU_PREP_OK" not in out:
-            raise RuntimeError(f"Prep failed rc={rc}: {err[-500:]}")
+        if rc != 0 or tripped or "GPU_PREP_OK" not in out or "CudaDevice" not in out:
+            raise RuntimeError(f"Prep failed rc={rc}: {(err or out)[-500:]}")
 
         rc, tail, tripped = _run_detached_remote_script_with_polling(
             session_name,
@@ -524,6 +530,7 @@ def main() -> None:
             t_alloc_start=t_alloc,
             poll_interval_s=20.0,
             max_wall_s=1500.0,
+            remote_cwd="/content/slwm_v4",
         )
         print(tail[-3500:], flush=True)
         if rc != 0 or tripped or "GATE3_STEADY_STATE_LATENCY_DONE" not in tail:
